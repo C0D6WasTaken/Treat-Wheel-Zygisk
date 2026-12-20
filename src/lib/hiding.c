@@ -74,6 +74,13 @@ int do_zygote_mountinfo_leak_hiding(struct api_table *api_table, JNIEnv *tw_env)
     return 0;
   }
 
+  pid_t zygote_pid = getppid();
+  if (write_loop(cfd, &zygote_pid, sizeof(zygote_pid)) == -1) {
+    PLOGE("ZMLH: Write zygote_pid");
+
+    return 0;
+  }
+
   uint8_t has_mnt_string;
   if (read(cfd, &has_mnt_string, sizeof(has_mnt_string)) == -1) {
     PLOGE("ZMLH: Read has_mnt_string");
@@ -581,24 +588,19 @@ int do_atexit_hiding(struct api_table *api_table, JNIEnv *tw_env) {
 
   LOGD("AH: Found atexit array at %p with size %zu and capacity %zu", (void *)atexit_array->array_, atexit_array->size_, atexit_array->capacity_);
 
-  /* TODO: Optimize by quickly iterating to see which is the real end (without counting
-             the Zygisk module handlers), and set the size to there, and before that, memset
-             the old ones. */
+  /* INFO: We find the block that has tons of libart.so entries one after the
+             another. ReZygisk initializes modules AFTER ART initialization, so
+             Zygisk module atexit entries can only be AFTER it.
+
+           To optimize the code, we first walk backwards to find the block, and then
+             walk normally from them on, since otherwise we'd need to check ~800 entries
+             when libart.so is always in the tail/end.
+  */
+  size_t libart_block_i = 0;
+  size_t libart_block_candidate_entries = 0;
   for (size_t i = atexit_array->size_; i > 0; i--) {
     struct AtExitEntry *entry = &atexit_array->array_[i - 1];
-
-    if (entry->func_ptr == NULL) {
-      size_t remove_index = i - 1;
-      if (remove_index + 1 < atexit_array->size_)
-        memmove(&atexit_array->array_[remove_index],  &atexit_array->array_[remove_index + 1],  (atexit_array->size_ - remove_index - 1) * sizeof(struct AtExitEntry));
-
-      atexit_array->size_--;
-      atexit_array->total_appends_--;
-
-      LOGD("AH: Removed atexit entry at index %zu, new size is %zu", remove_index, atexit_array->size_);
-
-      continue;
-    }
+    if (entry->func_ptr == NULL) continue;
 
     Dl_info info;
     if (dladdr((void *)entry->func_ptr, &info) == 0) {
@@ -607,13 +609,57 @@ int do_atexit_hiding(struct api_table *api_table, JNIEnv *tw_env) {
       continue;
     }
 
-    if (strstr(info.dli_fname, "libminikin.so") != NULL) {
-      LOGD("AH: Found Minikin entry at index %zu, stopping.", i - 1);
+    if (strstr(info.dli_fname, "libart.so")) {
+      LOGD("AH: Found libart entry at index %zu.", i - 1);
 
-      break;
+      if (libart_block_i == 0) libart_block_i = i - 1;
+      libart_block_candidate_entries++;
+
+      if (libart_block_candidate_entries >= 5) {
+        LOGD("AH: Found 5 consecutive libart entries, stopping at index %zu.", i - 1);
+
+        break;
+      }
+
+      continue;
     }
 
-    // LOGD("AH: Atexit entry at index %zu: func_ptr=%p (%s), arg=%p, dso_handle=%p", i - 1, (void *)entry->func_ptr, info.dli_fname, entry->arg, entry->dso_handle);
+    /* INFO: Something weird appeared. Not in the libart.so contiguous block */
+    libart_block_i = 0;
+    libart_block_candidate_entries = 0;
+  }
+
+  /* INFO: No, there CAN'T be a libart.so entry in the start, so we can use 0, yes */
+  if (libart_block_i == 0) {
+    LOGE("AH: Failed to find a contiguous block of libart entries, skipping.");
+
+    set_writable(atexit_array, false, 0, atexit_array->size_);
+
+    pthread_mutex_unlock(atexit_lock);
+
+    elf_destroy(libc);
+
+    return 0;
+  }
+
+  for (size_t i = libart_block_i; i < atexit_array->size_; i++) {
+    struct AtExitEntry *entry = &atexit_array->array_[i];
+
+    if (entry->func_ptr == NULL) {
+      if (i + 1 < atexit_array->size_)
+        memmove(&atexit_array->array_[i],  &atexit_array->array_[i + 1],  (atexit_array->size_ - i - 1) * sizeof(struct AtExitEntry));
+
+      atexit_array->size_--;
+      atexit_array->total_appends_--;
+      atexit_array->extracted_count_--;
+
+      LOGD("AH: Removed atexit entry at index %zu, new size is %zu", i, atexit_array->size_);
+
+      /* The entry at i + 1 shifted into index i; step back so the loop re-checks it. */
+      i--;
+
+      continue;
+    }
   }
 
   size_t old_bytes = _page_end(old_size * sizeof(struct AtExitEntry));
@@ -635,6 +681,16 @@ int do_atexit_hiding(struct api_table *api_table, JNIEnv *tw_env) {
 
 typedef void SoInfo;
 
+static int find_linker_name_cb(struct dl_phdr_info *info, size_t size, void *data) {
+  (void) size;
+
+  if (!info->dlpi_name || !strstr(info->dlpi_name, "/linker")) return 0;
+
+  *(const char **)data = info->dlpi_name;
+
+  return 1;
+}
+
 int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
   (void) api_table; (void) tw_env;
 
@@ -648,23 +704,18 @@ int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
   }
 
   void (*protected_data_protect)(void) = (void (*)(void))getSymbAddress(linker, "__dl__ZN18ProtectedDataGuardD2Ev");
-  if (!protected_data_protect) {
+  if (!protected_data_protect)
     protected_data_protect = (void (*)(void))getSymbAddress(linker, "__dl__ZN18ProtectedDataGuardD1Ev");
-  
-    if (!protected_data_protect) {
-      LOGE("FH: Failed to find protected_data_protect");
-
-      elf_destroy(linker);
-
-      return 0;
-    }
-  }
 
   void (*protected_data_unprotect)(void) = (void (*)(void))getSymbAddress(linker, "__dl__ZN18ProtectedDataGuardC2Ev");
-  if (!protected_data_unprotect) {
+  if (!protected_data_unprotect)
     protected_data_unprotect = (void (*)(void))getSymbAddress(linker, "__dl__ZN18ProtectedDataGuardC1Ev");
-    if (!protected_data_unprotect) {
-      LOGE("FH: Failed to find protected_data_unprotect");
+
+  void (*protect_data)(void *, int) = NULL;
+  if (!protected_data_protect || !protected_data_unprotect) {
+    protect_data = (void (*)(void *, int))getSymbAddress(linker, "__dl__ZN18ProtectedDataGuard12protect_dataEi");
+    if (!protect_data) {
+      LOGE("FH: Failed to find ProtectedDataGuard symbols");
 
       elf_destroy(linker);
 
@@ -672,9 +723,11 @@ int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
     }
   }
 
-  const char *(*get_realpath)(void *) = (const char *(*)(void *))getSymbAddress(linker, "__dl__ZNK6soinfo12get_realpathEv");
-  if (!get_realpath) {
-    LOGE("FH: Failed to find get_realpath");
+  const char *linker_name = NULL;
+  dl_iterate_phdr(find_linker_name_cb, &linker_name);
+
+  if (!linker_name) {
+    LOGE("FH: Failed to find linker name");
 
     elf_destroy(linker);
 
@@ -744,6 +797,7 @@ int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
 
   int solist_next_offset = -1;
   int solist_size_offset = -1;
+  int solist_link_map_offset = -1;
   int solist_size_constructors_called_offset = -1;
 
   for (size_t i = 0; i < 1024 / sizeof(void *); i++) {
@@ -765,8 +819,10 @@ int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
       uintptr_t look_forward = (uintptr_t)field_solinker + index_gap * sizeof(void *);
 
       bool *is_constructors_called = (bool *)look_forward;
-      if (*is_constructors_called == true && map->l_name == get_realpath(solinker))
+      if (*is_constructors_called == true && map->l_addr == (ElfW(Addr))linker->base && map->l_name == linker_name) {
+        solist_link_map_offset = i * sizeof(void *);
         solist_size_constructors_called_offset = look_forward - (uintptr_t)solinker;
+      }
     }
 
     if (solist_next_offset != -1 && solist_size_offset != -1 && solist_size_constructors_called_offset != -1) break;
@@ -786,18 +842,22 @@ int do_frida_hiding(struct api_table *api_table, JNIEnv *tw_env) {
 
   bool found_frida = false;
   for (SoInfo *so = head; so; so = *(SoInfo **)((uintptr_t)so + solist_next_offset)) {
-    const char *realpath = get_realpath(so);
+    const char *realpath = ((struct link_map *)((uintptr_t)so + solist_link_map_offset))->l_name;
     if (!realpath || (!str_equal(realpath, "/memfd:frida-agent-64.so") && !str_equal(realpath, "/memfd:frida-agent-32.so"))) continue;
 
     LOGI("FH: Found frida SoInfo at %p with realpath %s, removing from list", so, realpath);
 
     found_frida = true;
 
-    (*protected_data_unprotect)();
+    if (protect_data) protect_data(NULL, PROT_READ | PROT_WRITE);
+    else protected_data_unprotect();
+
     *(size_t *)((uintptr_t)so + solist_size_offset) = 0;
     *(bool *)((uintptr_t)so + solist_size_constructors_called_offset) = false;
     soinfo_unload(so);
-    (*protected_data_protect)();
+
+    if (protect_data) protect_data(NULL, PROT_READ);
+    else protected_data_protect();
 
     break;
   }
